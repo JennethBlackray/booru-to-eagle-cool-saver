@@ -8,6 +8,7 @@
  * - Keep-alive alarm prevents Chrome from killing the worker during long downloads
  */
 importScripts('../content/blockhash.js');
+importScripts('tag-groups.js');
 const EAGLE_API_URL = 'http://localhost:41595';
 const DOWNLOAD_TIMEOUT_MS = 360000; // 6 minutes
 const DOWNLOAD_WAIT_TIMEOUT_MS = 300000; // 5 minutes
@@ -689,7 +690,8 @@ async function loadHotkeys() {
 let currentSettings = {
   parseNotes: true,
   yandereFix: false,
-  fileNameFormat: 'postId'
+  fileNameFormat: 'postId',
+  autoTagGroups: true
 };
 async function loadSettingsBg() {
   try {
@@ -1133,6 +1135,9 @@ class DownloadSaveQueue {
           broadcast: true
         }).catch(() => {});
 
+        // Put new tags into Eagle tag groups by Sankaku tag type (background/tag-groups.js)
+        scheduleTagGroupSync(task.saveData?.tags);
+
         // Compute and store pHash for the newly saved item (supports both base64 and url direct)
         if (typeof BlockHash !== 'undefined') {
           (async () => {
@@ -1363,10 +1368,77 @@ function extractPostIdFromTaskId(taskId) {
   return null;
 }
 // ==================== DOWNLOAD FUNCTIONS ====================
+/**
+ * File hosts whose Cloudflare challenge rejects service-worker fetches (HTTP 403 + HTML) and that
+ * Eagle's own downloader cannot reach either. Files are fetched by the content script of the post tab
+ * (CORS granted by THUMB_CORS_RULES) and pulled back in base64 chunks.
+ */
+const PAGE_CONTEXT_FETCH_HOSTS = ['cdn.donmai.us'];
+/** Chunk size for pulling page-fetched files; a multiple of 3 so base64 chunks concatenate */
+const PAGE_FETCH_CHUNK_BYTES = 6 * 1024 * 1024;
+/**
+ * @param {string} url
+ * @returns {boolean}
+ */
+function needsPageContextFetch(url) {
+  try {
+    return PAGE_CONTEXT_FETCH_HOSTS.includes(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+/**
+ * Download a file through the content script of the given tab (see PAGE_CONTEXT_FETCH_HOSTS)
+ * @returns {Promise<{success: boolean, base64?: string, mimeType?: string, error?: string}>}
+ */
+async function downloadViaPageContext({ url, tabId, taskId, signal, isTopQueue }) {
+  const abortPromise = new Promise((_, reject) => {
+    if (signal?.aborted) reject(new Error('Aborted'));
+    signal?.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
+  });
+  abortPromise.catch(() => {});
+  const send = (msg) => Promise.race([chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }), abortPromise]);
+  let fileId = null;
+  try {
+    if (taskId && (!isTopQueue || isTopQueue())) reportDownloadProgress(5, 'Downloading...', taskId);
+    const start = await send({ action: 'pageFetchStart', url });
+    if (!start?.success) return { success: false, error: start?.error || 'Page fetch failed' };
+    fileId = start.id;
+    const mimeType = start.mimeType || 'application/octet-stream';
+    const parts = [];
+    for (let offset = 0; offset < start.size; offset += PAGE_FETCH_CHUNK_BYTES) {
+      const chunk = await send({ action: 'pageFetchChunk', id: fileId, offset, length: PAGE_FETCH_CHUNK_BYTES });
+      if (!chunk?.success) return { success: false, error: chunk?.error || 'Page fetch chunk failed' };
+      parts.push(chunk.data);
+      if (taskId && start.size > 3 * 1024 * 1024 && (!isTopQueue || isTopQueue())) {
+        const received = Math.min(start.size, offset + PAGE_FETCH_CHUNK_BYTES);
+        const mbRec = (received / (1024 * 1024)).toFixed(1);
+        const mbTotal = (start.size / (1024 * 1024)).toFixed(1);
+        reportDownloadProgress(Math.min(89, Math.round((received / start.size) * 89)), `Downloading ${mbRec}/${mbTotal}MB`, taskId);
+      }
+    }
+    fileId = null; // the content script drops the file after the last chunk
+    return { success: true, base64: `data:${mimeType};base64,${parts.join('')}`, mimeType };
+  } catch (e) {
+    if (e.message === 'Aborted' || signal?.aborted) return { success: false, error: 'Aborted' };
+    return { success: false, error: e.message };
+  } finally {
+    if (fileId) chrome.tabs.sendMessage(tabId, { action: 'pageFetchRelease', id: fileId }, { frameId: 0 }).catch(() => {});
+  }
+}
 async function downloadImageAsBase64({ url, referer, tabId, taskId, signal, isTopQueue }) {
   if (!url) return { success: false, error: 'URL is required' };
   const log = (msg) => console.log(`[Download ${taskId || '?'}] ${msg}`);
   log(`Starting: ${url}`);
+  if (tabId && needsPageContextFetch(url)) {
+    const pageResult = await downloadViaPageContext({ url, tabId, taskId, signal, isTopQueue });
+    if (pageResult.success) {
+      log(`Downloaded via page context, type: ${pageResult.mimeType}`);
+      return pageResult;
+    }
+    if (pageResult.error === 'Aborted') return pageResult;
+    log(`Page-context fetch failed (${pageResult.error}), trying background fetch`);
+  }
   let lastError = null;
   const isRule34Video = url.includes('rule34video.com');
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -2305,7 +2377,8 @@ if (typeof chrome !== 'undefined' && chrome.declarativeNetRequest?.getDynamicRul
   }).catch(() => {});
 }
 // Danbooru's CDN (cdn.donmai.us) sits behind a Cloudflare challenge that rejects service-worker fetches,
-// so thumbnails are hashed from the page context instead. Grant CORS to those page-initiated fetches only.
+// so thumbnails (pHash) and original files (downloadViaPageContext) are fetched from the page context instead.
+// Grant CORS to those page-initiated fetches only.
 const THUMB_CORS_RULES = [
   { id: 9101, cdn: 'cdn.donmai.us', pageOrigin: 'https://danbooru.donmai.us' }
 ];

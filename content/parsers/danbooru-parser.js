@@ -5,9 +5,12 @@
  * 
  * Site structure notes:
  * - Post pages: /posts/{id}
- * - Image URL: data-file-url attribute on #c-posts #a-show
+ * - Image URL: data-file-url on section.image-container (older layout: on #c-posts #a-show)
  * - Tags: #tag-list a.search-tag
- * - Dimensions: data-file-width/data-file-height attributes
+ * - Dimensions: data-width/data-height on section.image-container
+ *   (older layout: data-file-width/data-file-height on #a-show)
+ * - Files live on cdn.donmai.us behind a Cloudflare challenge: the background worker
+ *   downloads them through the page context (see downloadViaPageContext)
  * 
  * @module parsers/danbooru
  */
@@ -36,6 +39,31 @@ class DanbooruParser extends BaseParser {
   }
 
   /**
+   * Element carrying the post file data attributes
+   * Current layout: section.image-container; older layout: #c-posts #a-show
+   * @returns {Element|null}
+   */
+  _getFileDataElement() {
+    return document.querySelector('section.image-container[data-file-url]')
+      || document.querySelector('#c-posts #a-show[data-file-url]')
+      || document.querySelector('section.image-container')
+      || document.querySelector('#c-posts #a-show');
+  }
+
+  /**
+   * Extension of the post file (from data-file-ext or the file URL)
+   * @returns {string|null}
+   */
+  _getFileExt() {
+    const el = this._getFileDataElement();
+    const ext = el?.getAttribute('data-file-ext');
+    if (ext) return ext.toLowerCase();
+    const fileUrl = el?.getAttribute('data-file-url');
+    const match = fileUrl && fileUrl.match(/\.([a-z0-9]+)(?:[?#]|$)/i);
+    return match ? match[1].toLowerCase() : null;
+  }
+
+  /**
    * Check if current post is a video (mp4, webm)
    * @returns {boolean}
    */
@@ -43,12 +71,9 @@ class DanbooruParser extends BaseParser {
     // Check for video element on the page
     if (document.querySelector('video')) return true;
     
-    // Check data-file-ext attribute for video extensions
-    const imageSection = document.querySelector('#c-posts #a-show');
-    if (imageSection) {
-      const ext = imageSection.getAttribute('data-file-ext');
-      if (ext && ['mp4', 'webm'].includes(ext.toLowerCase())) return true;
-    }
+    // Check file extension for video extensions
+    const ext = this._getFileExt();
+    if (ext && ['mp4', 'webm'].includes(ext)) return true;
     
     // Check og:type for video
     const ogType = document.querySelector('meta[property="og:type"]');
@@ -64,7 +89,7 @@ class DanbooruParser extends BaseParser {
    */
   getImageUrl() {
     // Try data attribute first (most reliable - works for both images and videos)
-    const imageSection = document.querySelector('#c-posts #a-show');
+    const imageSection = this._getFileDataElement();
     if (imageSection) {
       const fileUrl = imageSection.getAttribute('data-file-url');
       if (fileUrl) return fileUrl.trim();
@@ -173,10 +198,10 @@ class DanbooruParser extends BaseParser {
    */
   getImageDimensions() {
     // Try data attributes on image container (works for both images and videos)
-    const imageSection = document.querySelector('#c-posts #a-show');
+    const imageSection = this._getFileDataElement();
     if (imageSection) {
-      const width = imageSection.getAttribute('data-file-width');
-      const height = imageSection.getAttribute('data-file-height');
+      const width = imageSection.getAttribute('data-width') || imageSection.getAttribute('data-file-width');
+      const height = imageSection.getAttribute('data-height') || imageSection.getAttribute('data-file-height');
       if (width && height) {
         return {
           width: parseInt(width, 10) || 0,
@@ -208,7 +233,7 @@ class DanbooruParser extends BaseParser {
    * - Sensitive (q) = questionable
    * - Explicit (e) = explicit
    * 
-   * Found in #post-information as "Rating: s" or via meta tags
+   * Found in #post-information as "Rating: General" (first letter is the code) or via meta tags
    */
   getRating() {
     // Check #post-information for rating

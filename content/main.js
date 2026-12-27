@@ -550,6 +550,15 @@
         } else if (message.action === 'parseForMainPageSave') {
           handleParseForMainPageSave(message).then(sendResponse);
           return true;
+        } else if (message.action === 'pageFetchStart') {
+          handlePageFetchStart(message).then(sendResponse);
+          return true;
+        } else if (message.action === 'pageFetchChunk') {
+          handlePageFetchChunk(message).then(sendResponse);
+          return true;
+        } else if (message.action === 'pageFetchRelease') {
+          pageFetchStore.delete(message.id);
+          sendResponse({ ok: true });
         } else if (message.action === 'pingContentScript') {
           sendResponse(handlePingContentScript());
         } else if (message.action === 'hotkeysUpdated') {
@@ -826,6 +835,68 @@
     } catch (canvasError) {
       // Canvas tainted by CORS - cannot extract
       reject(new Error('Canvas tainted by CORS: ' + canvasError.message));
+    }
+  }
+
+  // ==================== PAGE-CONTEXT FILE FETCH ====================
+  // Some CDNs (cdn.donmai.us) put a Cloudflare challenge in front of requests made by the
+  // service worker (HTTP 403 + HTML), while requests from the page itself pass. The background
+  // worker asks the post tab to fetch the file and pulls it back in base64 chunks
+  // (a single runtime message is limited to 64MB).
+
+  /** @type {Map<string, {blob: Blob, timer: number}>} */
+  const pageFetchStore = new Map();
+  const PAGE_FETCH_TIMEOUT_MS = 360000;
+  const PAGE_FETCH_KEEP_MS = 600000;
+
+  /**
+   * Fetch a file with the page's cookies/origin and keep it until the background pulls it
+   * @param {{url: string}} message
+   * @returns {Promise<{success: boolean, id?: string, size?: number, mimeType?: string, error?: string}>}
+   */
+  async function handlePageFetchStart({ url }) {
+    try {
+      const response = await fetch(url, {
+        credentials: 'include',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(PAGE_FETCH_TIMEOUT_MS)
+      });
+      if (!response.ok) return { success: false, error: `HTTP ${response.status}` };
+      const mimeType = response.headers.get('content-type') || '';
+      if (mimeType.includes('text/html')) return { success: false, error: 'Received HTML instead of image' };
+      const blob = await response.blob();
+      const id = `pf-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      const timer = setTimeout(() => pageFetchStore.delete(id), PAGE_FETCH_KEEP_MS);
+      pageFetchStore.set(id, { blob, timer });
+      return { success: true, id, size: blob.size, mimeType: mimeType || blob.type };
+    } catch (e) {
+      return { success: false, error: e.name === 'TimeoutError' ? 'Page fetch timed out' : e.message };
+    }
+  }
+
+  /**
+   * Return a slice of a fetched file as base64 (offset/length must be multiples of 3
+   * so the chunks concatenate into one valid base64 string)
+   * @param {{id: string, offset: number, length: number}} message
+   * @returns {Promise<{success: boolean, data?: string, error?: string}>}
+   */
+  async function handlePageFetchChunk({ id, offset, length }) {
+    const entry = pageFetchStore.get(id);
+    if (!entry) return { success: false, error: 'Page fetch data expired' };
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error || new Error('Failed to read chunk'));
+        reader.readAsDataURL(entry.blob.slice(offset, offset + length));
+      });
+      if (offset + length >= entry.blob.size) {
+        clearTimeout(entry.timer);
+        pageFetchStore.delete(id);
+      }
+      return { success: true, data: dataUrl.slice(dataUrl.indexOf(',') + 1) };
+    } catch (e) {
+      return { success: false, error: e.message };
     }
   }
 

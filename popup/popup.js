@@ -29,6 +29,7 @@ const collapseArrow = document.getElementById('collapse-arrow');
 const advancedContent = document.getElementById('advanced-content');
 const toggleParseNotes = document.getElementById('toggle-parse-notes');
 const toggleYandereFix = document.getElementById('toggle-yandere-fix');
+const toggleAutoTagGroups = document.getElementById('toggle-auto-tag-groups');
 
 let advancedExpanded = false;
 
@@ -53,6 +54,7 @@ async function loadAdvancedSettings() {
   const settings = stored.settings || { parseNotes: true, yandereFix: false, fileNameFormat: 'postId' };
   toggleParseNotes.checked = settings.parseNotes !== false;
   toggleYandereFix.checked = !!settings.yandereFix;
+  toggleAutoTagGroups.checked = settings.autoTagGroups !== false;
 
   const currentFormat = settings.fileNameFormat || 'postId';
   document.querySelectorAll('#naming-format-control .segment-btn').forEach(btn => {
@@ -86,6 +88,17 @@ toggleYandereFix.addEventListener('change', async () => {
   await saveAdvancedSettings(settings);
 
   // Notify all tabs of settings change
+  chrome.runtime.sendMessage({
+    action: 'settingsChanged',
+    settings: settings
+  });
+});
+
+toggleAutoTagGroups.addEventListener('change', async () => {
+  const settings = (await chrome.storage.local.get('settings')).settings || {};
+  settings.autoTagGroups = toggleAutoTagGroups.checked;
+  await saveAdvancedSettings(settings);
+
   chrome.runtime.sendMessage({
     action: 'settingsChanged',
     settings: settings
